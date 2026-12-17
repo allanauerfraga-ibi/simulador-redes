@@ -4535,6 +4535,11 @@ setTimeout(()=>{
   cliPrint('=== Allan Fraga - Simulador de Rede ===','c-ok');
   cliPrint('Área de trabalho vazia. Use o menu <b>➕ Adicionar</b> para começar.','c-info');
   cliPrint('O botão <b>❔ Ajuda</b> abre o tutorial do simulador.','c-sys');
+  const practiceKey = new URLSearchParams(location.search).get('pratica');
+  if (practiceKey && !examState.active && /^(lan[1-7]|wifi[1-7]|city[1-3])$/.test(practiceKey)
+      && CLASS_ACTIVITIES[practiceKey]?.room !== 'exam' && CLASS_ACTIVITIES[practiceKey]) {
+    startClassActivity(practiceKey);
+  }
 },400);
 </script>
 

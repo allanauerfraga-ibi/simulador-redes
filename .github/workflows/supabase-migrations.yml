@@ -1,51 +1,84 @@
-name: Atualizar banco Supabase
+name: Validar e publicar o Simulador AllanNet
 
 on:
+  pull_request:
+    branches: [main]
   push:
     branches: [main]
-    paths:
-      - "supabase/migrations/**"
-      - "supabase/functions/**"
-      - "supabase/config.toml"
-      - ".github/workflows/supabase-migrations.yml"
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: allannet-simulator-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  migrate:
+  validate:
     runs-on: ubuntu-latest
-    env:
-      SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
-      SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
-      SUPABASE_PROJECT_ID: ${{ secrets.SUPABASE_PROJECT_REF }}
-      SUPABASE_POOLER_HOST: aws-1-sa-east-1.pooler.supabase.com
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-
-      - name: Avisar quando faltarem os dados seguros
-        if: ${{ env.SUPABASE_ACCESS_TOKEN == '' || env.SUPABASE_DB_PASSWORD == '' || env.SUPABASE_PROJECT_ID == '' }}
-        run: echo "::warning::Cadastre SUPABASE_ACCESS_TOKEN, SUPABASE_DB_PASSWORD, SUPABASE_PROJECT_REF nos Secrets do repositório e execute novamente este fluxo."
-
-      - name: Instalar Supabase CLI
-        if: ${{ env.SUPABASE_ACCESS_TOKEN != '' && env.SUPABASE_DB_PASSWORD != '' && env.SUPABASE_PROJECT_ID != '' }}
-        uses: supabase/setup-cli@v1
         with:
-          version: latest
-
-      - name: Conectar ao projeto Supabase
-        if: ${{ env.SUPABASE_ACCESS_TOKEN != '' && env.SUPABASE_DB_PASSWORD != '' && env.SUPABASE_PROJECT_ID != '' }}
-        run: supabase link --project-ref "$SUPABASE_PROJECT_ID"
-
-      - name: Aplicar atualizações do banco por IPv4
-        if: ${{ env.SUPABASE_ACCESS_TOKEN != '' && env.SUPABASE_DB_PASSWORD != '' && env.SUPABASE_PROJECT_ID != '' }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Validar os scripts do Simulador
         run: |
-          ENCODED_PASSWORD="$(python3 - <<'PY'
-          import os
-          import urllib.parse
-          print(urllib.parse.quote(os.environ["SUPABASE_DB_PASSWORD"], safe=""))
-          PY
-          )"
-          DB_URL="postgresql://postgres.${SUPABASE_PROJECT_ID}:${ENCODED_PASSWORD}@${SUPABASE_POOLER_HOST}:5432/postgres"
-          supabase db push --db-url "$DB_URL" --yes
+          node --check scripts/publish-hosting.mjs
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          import { Script } from 'node:vm';
+          const html = readFileSync('index.html', 'utf8');
+          const scripts = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].filter(script => script[1].trim());
+          assert.ok(scripts.length, 'Nenhum script encontrado no simulador');
+          for (const [, source] of scripts) new Script(source);
+          NODE
+
+  deploy:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      SUPABASE_REF: puykkgwdaieoleerdrnv
+      SUPABASE_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: supabase/setup-cli@v1
+        with:
+          version: '3.7.0'
+      - name: Aplicar migrações pendentes do Simulador
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.ALLANNET_CI_SUPABASE_TOKEN }}
+        run: |
+          if [[ -z "$SUPABASE_ACCESS_TOKEN" ]]; then
+            echo '::error::Configure ALLANNET_CI_SUPABASE_TOKEN no GitHub Actions do Simulador.'
+            exit 1
+          fi
+          supabase db push --remote="$SUPABASE_REF" --skip-vault --yes
+      - name: Autorizar Firebase por OpenID Connect
+        id: firebase
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: projects/791893533834/locations/global/workloadIdentityPools/allannet-actions/providers/github
+          service_account: allannet-hosting-ci@portal-allan-fraga.iam.gserviceaccount.com
+          token_format: access_token
+          create_credentials_file: false
+          export_environment_variables: false
+      - name: Publicar o Simulador preservando OAuth
+        env:
+          HOSTING_SITE: allannet-edu-allanfraga
+          HOSTING_ACCESS_TOKEN: ${{ steps.firebase.outputs.access_token }}
+        run: node scripts/publish-hosting.mjs --publish
